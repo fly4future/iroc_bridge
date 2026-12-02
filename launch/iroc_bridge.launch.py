@@ -45,8 +45,8 @@ def load_robot_names(network_config_path: str) -> list[str]:
 def launch_setup(context, *args, **kwargs):
 
     pkg_share = get_package_share_directory("iroc_bridge")
-    # Resolve runtime values
-    ground_station = LaunchConfiguration("ground_station").perform(context)
+    # Resolve runtime values: the bridge runs on a drone, next to its mission manager
+    robot_name = LaunchConfiguration("robot_name").perform(context)
 
     # These were expanded via SetLaunchConfiguration before OpaqueFunction
     network_config = LaunchConfiguration("network_config").perform(context)
@@ -57,56 +57,42 @@ def launch_setup(context, *args, **kwargs):
 
     robot_names = load_robot_names(network_config)
 
-    static_remappings = [
-        ("~/fleet_manager_feedback_in", f"/{ground_station}/iroc_fleet_manager/feedback"),
-        ("~/mission_action_client_in", "iroc_fleet_manager"),
-        ("~/change_fleet_mission_state_svc_in", "iroc_fleet_manager/change_fleet_mission_state"),
-        ("~/change_robot_mission_state_svc_in", "iroc_fleet_manager/change_robot_mission_state"),
-        ("~/get_world_origin_svc_in", "iroc_fleet_manager/get_world_origin"),
-        ("~/get_safety_border_svc_in", "iroc_fleet_manager/get_safety_border"),
-        ("~/get_obstacles_svc_in", "iroc_fleet_manager/get_obstacles"),
-        ("~/get_mission_data_svc_in", "iroc_fleet_manager/get_mission_data"),
-        ("~/upload_fleet_mission_svc_in", "iroc_fleet_manager/upload_fleet_mission"),
-        ("~/unload_fleet_mission_svc_in", "iroc_fleet_manager/unload_fleet_mission"),
-    ]
-
-
     default_config = os.path.join(pkg_share, "config", "config.yaml")
 
     dynamic_remappings = []
-    for robot_name in robot_names:
+    for name in robot_names:
         dynamic_remappings.extend([
             # Topics (subs)
-            (f"/{robot_name}/general_robot_info_in",
-             f"/{robot_name}/diagnostics_manager/general_robot_info"),
-            (f"/{robot_name}/state_estimation_info_in",
-             f"/{robot_name}/diagnostics_manager/state_estimation_info"),
-            (f"/{robot_name}/control_info_in", f"/{robot_name}/diagnostics_manager/control_info"),
-            (f"/{robot_name}/collision_avoidance_info_in",
-             f"/{robot_name}/diagnostics_manager/collision_avoidance_info"),
-            (f"/{robot_name}/uav_info_in", f"/{robot_name}/diagnostics_manager/uav_info"),
-            (f"/{robot_name}/system_health_info_in",
-             f"/{robot_name}/diagnostics_manager/system_health_info"),
-            (f"/{robot_name}/sensor_info_in", f"/{robot_name}/diagnostics_manager/sensor_info"),
+            (f"/{name}/general_robot_info_in",
+             f"/{name}/diagnostics_manager/general_robot_info"),
+            (f"/{name}/state_estimation_info_in",
+             f"/{name}/diagnostics_manager/state_estimation_info"),
+            (f"/{name}/control_info_in", f"/{name}/diagnostics_manager/control_info"),
+            (f"/{name}/collision_avoidance_info_in",
+             f"/{name}/diagnostics_manager/collision_avoidance_info"),
+            (f"/{name}/uav_info_in", f"/{name}/diagnostics_manager/uav_info"),
+            (f"/{name}/system_health_info_in",
+             f"/{name}/diagnostics_manager/system_health_info"),
+            (f"/{name}/sensor_info_in", f"/{name}/diagnostics_manager/sensor_info"),
 
             # Services
-            (f"/{robot_name}/takeoff_svc_in", f"/{robot_name}/uav_manager/takeoff"),
-            (f"/{robot_name}/land_svc_in", f"/{robot_name}/uav_manager/land"),
-            (f"/{robot_name}/hover_svc_in", f"/{robot_name}/control_manager/hover"),
-            (f"/{robot_name}/land_home_svc_in", f"/{robot_name}/uav_manager/land_home"),
-            (f"/{robot_name}/set_origin_svc_in", f"/{robot_name}/estimation_manager/set_world_origin"),
-            (f"/{robot_name}/set_safety_area_svc_in",
-             f"/{robot_name}/safety_area_manager/set_safety_border"),
-            (f"/{robot_name}/set_obstacle_svc_in",
-             f"/{robot_name}/safety_area_manager/set_obstacle"),
-            (f"/{robot_name}/velocity_reference_svc_in",
-             f"/{robot_name}/control_manager/velocity_reference"),
+            (f"/{name}/takeoff_svc_in", f"/{name}/uav_manager/takeoff"),
+            (f"/{name}/land_svc_in", f"/{name}/uav_manager/land"),
+            (f"/{name}/hover_svc_in", f"/{name}/control_manager/hover"),
+            (f"/{name}/land_home_svc_in", f"/{name}/uav_manager/land_home"),
+            (f"/{name}/set_origin_svc_in", f"/{name}/estimation_manager/set_world_origin"),
+            (f"/{name}/set_safety_area_svc_in",
+             f"/{name}/safety_area_manager/set_safety_border"),
+            (f"/{name}/set_obstacle_svc_in",
+             f"/{name}/safety_area_manager/set_obstacle"),
+            (f"/{name}/velocity_reference_svc_in",
+             f"/{name}/control_manager/velocity_reference"),
         ])
 
     # Container + component
     container = ComposableNodeContainer(
         name="iroc_bridge_container",
-        namespace=ground_station,
+        namespace=robot_name,
         package="rclcpp_components",
         executable="component_container_mt",
         output="screen",
@@ -115,14 +101,15 @@ def launch_setup(context, *args, **kwargs):
                 package="iroc_bridge",
                 plugin="iroc_bridge::IROCBridge",
                 name="iroc_bridge",
-                namespace=ground_station,
+                namespace=robot_name,
                 parameters=[
+                    {"robot_name": robot_name},
                     {"config": default_config},
                     {"custom_config": custom_config},
                     {"network_config": network_config},
                     {"use_sim_time": use_sim_time},
                 ],
-                remappings=static_remappings + dynamic_remappings,
+                remappings=dynamic_remappings,
             )
         ],
     )
@@ -133,9 +120,9 @@ def launch_setup(context, *args, **kwargs):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
-            "ground_station",
-            default_value=os.getenv("GS_NS", "gs"),
-            description="Namespace of the ground station.",
+            "robot_name",
+            default_value=os.getenv("UAV_NAME", ""),
+            description="The drone this bridge runs on (its mission manager answers the API).",
         ),
         DeclareLaunchArgument(
             "use_sim_time",

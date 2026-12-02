@@ -11,12 +11,14 @@
  * Key data flows:
  * - **Telemetry (ROS -> Web):** A main timer polls per-robot subscriber handlers and
  *   converts MRS diagnostic messages to JSON, broadcasting them via WebSocket.
- * - **Commands (Web -> ROS):** HTTP POST endpoints map to ROS service calls (takeoff,
- *   land, hover, set_origin, set_safety_border, etc.), forwarded to robots or fleet manager.
+ * - **Missions and commands (Web <-> ROS):** everything goes to the mission manager of the drone
+ *   this bridge runs on (tasks, operator commands, safety area / world origin); the mission managers
+ *   share it with the other drones. The bridge serves the whole fleet: it reads every drone's
+ *   heartbeat and the leader's plan from the swarm topics (src/mission_api.cpp).
  * - **Remote control (Web -> ROS):** A WebSocket endpoint receives joystick-style velocity
  *   commands and forwards them to the per-robot velocity_reference service.
- * - **Missions (Web <-> ROS):** HTTP endpoints for uploading, querying, and controlling
- *   fleet missions, backed by fleet manager service calls and an action client.
+ *
+ * See st_mission_manager/docs/ui_api.md for the API.
  */
 
 /* ROS */
@@ -28,6 +30,7 @@
 #include <mrs_lib/service_client_handler.h>
 #include <mrs_lib/subscriber_handler.h>
 #include <mrs_lib/publisher_handler.h>
+#include <mrs_lib/param_loader.h>
 
 /* ROS messages */
 #include <mrs_msgs/msg/path.hpp>
@@ -49,16 +52,22 @@
 #include <mrs_msgs/srv/velocity_reference_stamped_srv.hpp>
 #include <mrs_msgs/srv/set_obstacle_srv.hpp>
 
-/* Fleet manager interfaces */
-#include <iroc_fleet_manager/srv/change_fleet_mission_state_srv.hpp>
-#include <iroc_fleet_manager/srv/change_robot_mission_state_srv.hpp>
-#include <iroc_fleet_manager/srv/get_world_origin_srv.hpp>
-#include <iroc_fleet_manager/srv/get_safety_border_srv.hpp>
-#include <iroc_fleet_manager/srv/get_obstacles_srv.hpp>
-#include <iroc_fleet_manager/srv/get_mission_points_srv.hpp>
-#include <iroc_fleet_manager/srv/upload_fleet_mission_srv.hpp>
-#include <iroc_fleet_manager/srv/unload_fleet_mission_srv.hpp>
-#include <iroc_fleet_manager/action/execute_mission.hpp>
+/* Mission manager interfaces */
+#include <mission_manager_msgs/msg/environment.hpp>
+#include <mission_manager_msgs/msg/heartbeat.hpp>
+#include <mission_manager_msgs/msg/mission_command.hpp>
+#include <mission_manager_msgs/msg/plan.hpp>
+#include <mission_manager_msgs/msg/query.hpp>
+#include <mission_manager_msgs/msg/query_reply.hpp>
+#include <mission_manager_msgs/msg/roster.hpp>
+#include <mission_manager_msgs/msg/task.hpp>
+#include <mission_manager_msgs/srv/send_command.hpp>
+#include <mission_manager_msgs/srv/set_environment.hpp>
+#include <mission_manager_msgs/srv/set_roster.hpp>
+#include <mission_manager_msgs/srv/submit_task.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <mrs_msgs/msg/safety_area_manager_diagnostics.hpp>
+#include <condition_variable>
 
 /* IROC */
 #include <iroc_common/call_service.h>
@@ -88,10 +97,14 @@ using json = crow::json::wvalue;
 using vec3_t = Eigen::Vector3d;
 using vec4_t = Eigen::Vector4d;
 
-using Mission           = iroc_fleet_manager::action::ExecuteMission;
-using GoalHandleMission = rclcpp_action::ServerGoalHandle<Mission>;
-using MissionClient     = rclcpp_action::Client<iroc_fleet_manager::action::ExecuteMission>;
-using MissionGoalHandle = rclcpp_action::ClientGoalHandle<iroc_fleet_manager::action::ExecuteMission>;
+using HeartbeatMsg   = mission_manager_msgs::msg::Heartbeat;
+using PlanMsg        = mission_manager_msgs::msg::Plan;
+using TaskMsg        = mission_manager_msgs::msg::Task;
+using EnvironmentMsg = mission_manager_msgs::msg::Environment;
+using CommandMsg     = mission_manager_msgs::msg::MissionCommand;
+using RosterMsg      = mission_manager_msgs::msg::Roster;
+using QueryMsg       = mission_manager_msgs::msg::Query;
+using QueryReplyMsg  = mission_manager_msgs::msg::QueryReply;
 /**
  * \brief HTTP/WebSocket-to-ROS 2 bridge (ROS 2 composable component).
  *
@@ -156,17 +169,6 @@ private:
     Unknown
   };
 
-  /**
-   * \brief Mission state change service variants used to select the correct service call.
-   */
-  enum class Change_SvC_T
-  {
-    FleetWaypoint,
-    RobotWaypoint,
-    FleetCoverage,
-    RobotCoverage,
-    RobotAutonomyTest
-  };
 
   // | ---------------------- ROS parameters ------------------ |
 
@@ -228,24 +230,94 @@ private:
   /** \brief Polls all robot subscribers for new messages and triggers telemetry parsing/broadcasting. */
   void timerMain();
 
-  // | ----------------------- Fleet manager service clients ----------------------- |
+  // | ----------------------- Mission manager (src/mission_api.cpp) ----------------------- |
 
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::ChangeFleetMissionStateSrv> sc_change_fleet_mission_state_;
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::ChangeRobotMissionStateSrv> sc_change_robot_mission_state_;
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::GetWorldOriginSrv>          sc_get_world_origin_;
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::GetSafetyBorderSrv>         sc_get_safety_border_;
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::GetObstaclesSrv>            sc_get_obstacles_;
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::GetMissionPointsSrv>        sc_get_mission_data_;
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::UploadFleetMissionSrv>      sc_upload_fleet_mission_;
-  mrs_lib::ServiceClientHandler<iroc_fleet_manager::srv::UnloadFleetMissionSrv>      sc_unload_fleet_mission_;
+  std::string robot_name_;   ///< The drone this bridge runs on.
+  double      plan_wait_s_;  ///< POST /mission waits this long for the leader's plan.
+  double      approval_timeout_s_;  ///< The mission managers' approval_timeout (shown to the UI).
+  double      query_timeout_s_;  ///< GET /robots/<other>/state waits this long for the other drone's bridge.
 
-  // | ----------------------- Action client ----------------------- |
+  mrs_lib::ServiceClientHandler<mission_manager_msgs::srv::SubmitTask>     sc_submit_task_;
+  mrs_lib::ServiceClientHandler<mission_manager_msgs::srv::SendCommand>    sc_send_command_;
+  mrs_lib::ServiceClientHandler<mission_manager_msgs::srv::SetEnvironment> sc_set_environment_;
+  mrs_lib::ServiceClientHandler<mission_manager_msgs::srv::SetRoster>      sc_set_roster_;
 
-  /** \brief Called when the fleet mission action completes. Resets goal handle and posts results to backend. */
-  void missionDoneCallback(const rclcpp_action::ClientGoalHandle<Mission>::WrappedResult &result);
+  rclcpp::Subscription<HeartbeatMsg>::SharedPtr   sub_heartbeat_;
+  rclcpp::Subscription<PlanMsg>::SharedPtr        sub_plan_;
+  rclcpp::Subscription<TaskMsg>::SharedPtr        sub_task_;
+  rclcpp::Subscription<EnvironmentMsg>::SharedPtr sub_environment_;
+  rclcpp::Subscription<RosterMsg>::SharedPtr      sub_roster_;
+  rclcpp::Subscription<QueryMsg>::SharedPtr       sub_query_;
+  rclcpp::Subscription<QueryReplyMsg>::SharedPtr  sub_query_reply_;
+  rclcpp::Subscription<mrs_msgs::msg::SafetyAreaManagerDiagnostics>::SharedPtr sub_safety_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_gs_connected_;
+  rclcpp::Publisher<QueryMsg>::SharedPtr            pub_query_;
+  rclcpp::Publisher<QueryReplyMsg>::SharedPtr       pub_query_reply_;
 
-  /** \brief Called on fleet mission feedback. Broadcasts per-robot progress via the feedback WebSocket. */
-  void missionFeedbackCallback(const Mission::Feedback::ConstSharedPtr feedback);
+  struct peer_t
+  {
+    HeartbeatMsg msg;
+    double       received = 0.0;  ///< steady clock [s]
+  };
+  /// One task of the fleet: several run at once (a cooperative one and single-drone ones), one per drone.
+  struct task_t
+  {
+    std::optional<TaskMsg> task;      ///< What the drones hold (from /swarm/task): the parameters the UI shows.
+    std::string            replaced_by;  ///< The task that replaced this one before its START ("" = none).
+    std::optional<PlanMsg> plan;      ///< The plan its drones follow (newest non-proposal).
+    std::optional<PlanMsg> proposal;  ///< An amendment waiting for approval.
+    bool                   sent = false;  ///< sent on /telemetry since the last change
+    double                 updated = 0.0; ///< steady clock [s]
+  };
+  std::map<std::string, peer_t> peers_;     ///< Every drone's last heartbeat (also this one's).
+  std::map<std::string, task_t> tasks_;     ///< By task uuid.
+  std::optional<EnvironmentMsg> environment_;  ///< What this drone was told (fleet-wide or for it), merged.
+  std::optional<RosterMsg>      roster_;
+  std::optional<mrs_msgs::msg::SafetyAreaManagerDiagnostics> own_safety_;  ///< What MRS on this drone has.
+  std::map<std::string, std::string> own_telemetry_;  ///< Last /telemetry message per type about this drone.
+  std::mutex                    mtx_mission_;  ///< Guards the members above.
+
+  std::map<std::string, QueryReplyMsg> replies_;  ///< Answers to this bridge's queries, by request id.
+  std::mutex                    mtx_replies_;
+  std::condition_variable       cv_replies_;
+
+  std::shared_ptr<TimerType> timer_status_;  ///< 2 Hz: MissionStatus, peer telemetry, feedback, gs link
+  void                       initializeMissionApi(mrs_lib::ParamLoader &param_loader);
+  void                       timerStatus();
+  void                       onHeartbeat(const HeartbeatMsg &msg);
+  void                       onPlan(const PlanMsg &msg);
+  void                       onTask(const TaskMsg &msg);
+  void                       forgetOldTasks();  ///< call with mtx_mission_ held
+  void                       onEnvironment(const EnvironmentMsg &msg);
+  void                       onQuery(const QueryMsg &msg);
+
+  double steadyNow() const;
+  bool   inFleet(const std::string &name) const;  ///< call with mtx_mission_ held
+  json   planToJson(const PlanMsg &plan, bool proposal);
+  /// The task the legacy /mission routes mean: this drone's, else the newest. Call with mtx_mission_ held.
+  std::string currentTask();
+  json   taskJson(const std::string &uuid);  ///< call with mtx_mission_ held
+  /// The task as the upload body (POST /mission) would give it, so the UI can show and edit what the drones hold.
+  json   taskToJson(const TaskMsg &task);
+  /// What GET /tasks lists: every task still held by a drone, and the newest ended ones. Call with mtx_mission_ held.
+  std::vector<std::string> listedTasks();
+  bool   heldByAnyDrone(const std::string &uuid);  ///< call with mtx_mission_ held
+  std::string taskState(const PlanMsg &plan);  ///< call with mtx_mission_ held
+  json   statusJson(const HeartbeatMsg &msg, double age);
+  /// This drone as it is: safety area from MRS, telemetry, mission status (JSON text).
+  std::string ownStateJson();
+  /// Sends an operator command through the own mission manager.
+  crow::response sendCommand(std::uint8_t type, const std::string &target, const std::string &plan_id,
+                             const std::string &task_uuid = "", bool fleet = false);
+  /// POST /fleet/{abort,pause,resume}: every drone of the fleet, whatever task it flies.
+  crow::response fleetCommandCallback(const std::string &type);
+  /// PUT /tasks/{uuid}: the upload body as a new task that replaces task uuid before its START.
+  crow::response replaceTaskCallback(const crow::request &req, const std::string &uuid);
+  crow::response taskCommand(const std::string &uuid, const std::string &type, const std::string &plan_id);
+  crow::response setEnvironment(EnvironmentMsg env, const crow::json::rvalue &body);
+  crow::response fleetCallback();
+  crow::response setRosterCallback(const crow::request &req);
+  crow::response robotInfoCallback(const std::string &robot, const std::string &what);
 
   // | ----------------------- Telemetry parsing ----------------------- |
 
@@ -286,19 +358,6 @@ private:
 
   // | ----------------------- Command dispatch ----------------------- |
 
-  /**
-   * \brief Dispatches a trigger command (takeoff/land/hover/home) to multiple robots.
-   * Maps the command_type string to a service client member via trigger_command_handlers_.
-   */
-  action_result_t commandAction(const std::vector<std::string> &robot_names, const std::string &command_type);
-
-  /**
-   * \brief Generic template that applies a service call to multiple robots via member pointer.
-   * Collects per-robot responses and returns aggregated success status with detailed message.
-   */
-  template <typename ServiceType>
-  action_result_t commandAction(const std::vector<std::string> &robot_names, mrs_lib::ServiceClientHandler<ServiceType> robot_handler_t::*handler_member,
-                                const std::shared_ptr<typename ServiceType::Request> &request);
 
   // | ----------------------- REST API callbacks ----------------------- |
 
@@ -320,22 +379,26 @@ private:
   /** \brief GET: Returns the current obstacles list from the fleet manager. */
   crow::response getObstaclesCallback(const crow::request &req);
 
-  /** \brief POST: Uploads a fleet mission (type + details JSON) to the fleet manager. */
+  /** \brief POST: A task for the fleet (WaypointPlanner / CoveragePlanner); waits for the plan. */
   crow::response uploadMissionCallback(const crow::request &req);
+  /// The upload body as a task. A response (400 / 409) when it is not one. Drones holding `replaced` count as free.
+  std::optional<crow::response> parseTask(const crow::json::rvalue &j, TaskMsg &task, std::string &note,
+                                          const std::string &replaced = "");
+  /// Hands the task to the own mission manager and waits for its plan (the answer of POST /mission).
+  crow::response submitTask(const TaskMsg &task, bool start_when_planned, const std::string &note);
+  /// Drones free for a new task; those holding `free_task` (the one being replaced) count as free.
+  std::vector<std::string> availableDrones(std::string &left_out, const std::string &free_task = "");
 
-  /** \brief Removes a fleet mission from the fleet manager. */
+  /** \brief DELETE: Cancels the task before START. */
   crow::response unloadMissionCallback();
 
-  /** \brief GET: Returns the current mission goal data from the fleet manager. */
+  /** \brief GET: The plan, its state and a pending amendment. */
   crow::response getMissionCallback(const crow::request &req);
 
-  /**
-   * \brief POST: Changes fleet-wide mission state (start/pause/stop).
-   * For "start" with no active mission, sends an async action goal and waits for acceptance.
-   */
+  /** \brief POST /mission/<start|pause|resume|abort|stop|approve|reject>. */
   crow::response changeFleetMissionStateCallback(const crow::request &req, const std::string &type);
 
-  /** \brief POST: Changes a single robot's mission state (start/pause/stop) by name. */
+  /** \brief POST /robots/<name>/mission/<pause|stop>: kept for the current UI (hover / home of one drone). */
   crow::response changeRobotMissionStateCallback(const crow::request &req, const std::string &robot_name, const std::string &type);
 
   /** \brief GET: Returns a JSON array of available robots (name + type) that have sent at least one message. */
@@ -387,15 +450,6 @@ private:
   crow::websocket::connection *active_feedback_connection_ = nullptr;  ///< Current feedback WebSocket client (single-client model).
   std::mutex                   mtx_feedback_connections_;              ///< Guards active_feedback_connection_.
 
-  // | ----------------------- Mission action client ----------------------- |
-
-  std::shared_ptr<MissionClient> mission_client_;      ///< Action client to the fleet manager's ExecuteMission action.
-  MissionGoalHandle::SharedPtr   current_goal_handle_; ///< Currently active fleet mission goal handle.
-  std::mutex                     mtx_current_goal_handle_;
-
-  // | ----------------------- Cached state ----------------------- |
-
-  mrs_msgs::msg::Point2D world_origin_; ///< Cached world origin (lat/lon), updated on setOriginCallback.
 };
 
 } // namespace iroc_bridge

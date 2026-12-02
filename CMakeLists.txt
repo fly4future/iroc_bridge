@@ -36,7 +36,8 @@ set(DEPENDENCIES
   rclcpp_action
   mrs_msgs
   mrs_lib
-  iroc_fleet_manager
+  mission_manager_msgs
+  std_msgs
   iroc_common
   sensor_msgs
   diagnostic_msgs
@@ -56,6 +57,7 @@ set(LIBRARIES
 
 add_library(IROCBridge SHARED
   src/iroc_bridge.cpp
+  src/mission_api.cpp
 )
 
 target_include_directories(IROCBridge
@@ -69,9 +71,9 @@ target_link_libraries(IROCBridge
     rclcpp_components::component
     rclcpp_action::rclcpp_action
     mrs_lib::mrs_lib
-    iroc_fleet_manager::iroc_fleet_manager
     iroc_common::iroc_common
-    ${iroc_fleet_manager_TARGETS}
+    ${mission_manager_msgs_TARGETS}
+    ${std_msgs_TARGETS}
     ${mrs_msgs_TARGETS}
     ${sensor_msgs_TARGETS}
 )
