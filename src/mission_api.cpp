@@ -13,6 +13,7 @@
 #include <atomic>
 
 #include <iroc_common/call_service.h>
+#include <mrs_msgs/msg/state.hpp>
 
 namespace iroc_bridge
 {
@@ -31,6 +32,26 @@ const char *phase_name(std::uint8_t phase) {
 const char *flight_name(std::uint8_t flight) {
   static const char *names[] = {"UNKNOWN", "ON_GROUND", "TAKING_OFF", "HOVERING", "FLYING", "LANDING", "MANUAL", "EMERGENCY"};
   return flight < 8 ? names[flight] : "UNKNOWN";
+}
+
+// MRS controls the drone (OFFBOARD on - from heartbeat's mrs_state)
+bool offboard(std::uint8_t mrs_state) {
+  using S = mrs_msgs::msg::State;
+  switch (mrs_state) {
+    case S::STATE_OFFBOARD:
+    case S::STATE_TAKEOFF:
+    case S::STATE_MIDAIR:
+    case S::STATE_HOVER:
+    case S::STATE_GOTO:
+    case S::STATE_TRAJECTORY:
+    case S::STATE_LAND:
+    case S::STATE_EHOVER:
+    case S::STATE_ELAND:
+    case S::STATE_FAILSAFE:
+      return true;
+    default:
+      return false;
+  }
 }
 
 const char *step_kind_name(std::uint8_t kind) {
@@ -616,7 +637,7 @@ void IROCBridge::timerStatus() {
                                  {"switchable_estimators", json::list()}}));
         messages.emplace_back("UavInfo", json({{"robot_name", name}, {"source", "relayed"},
                                  {"armed", m.armed},
-                                 {"offboard", m.armed},
+                                 {"offboard", offboard(m.mrs_state)},
                                  {"flight_state", flight_name(m.flight_state)},
                                  {"flight_duration", 0.0},
                                  {"mass_nominal", nullptr}}));

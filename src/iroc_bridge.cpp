@@ -336,6 +336,15 @@ void IROCBridge::timerMain() {
 
 void IROCBridge::parseGeneralRobotInfo(mrs_msgs::msg::GeneralRobotInfo::ConstSharedPtr general_robot_info) {
 
+  // "ready" as the mission manager reports it (preflight checks passed, no errors)
+  bool ready = general_robot_info->ready_for_automatic_takeoff;
+  {
+    std::scoped_lock lock(mtx_mission_);
+    if (const auto it = peers_.find(general_robot_info->robot_name); it != peers_.end() && steadyNow() - it->second.received < 2.0) {
+      ready = it->second.msg.ready_to_start;
+    }
+  }
+
   json json_msg = {
       {"robot_name", general_robot_info->robot_name},
       {"robot_type", general_robot_info->robot_type},
@@ -343,7 +352,7 @@ void IROCBridge::parseGeneralRobotInfo(mrs_msgs::msg::GeneralRobotInfo::ConstSha
        {{"voltage", general_robot_info->battery_state.voltage},
         {"percentage", general_robot_info->battery_state.percentage},
         {"wh_drained", general_robot_info->battery_state.wh_drained}}},
-      {"ready_to_start", general_robot_info->ready_for_automatic_takeoff},
+      {"ready_to_start", ready},
       {"problems_preventing_start", json::list(general_robot_info->missing_for_automatic_takeoff.begin(), general_robot_info->missing_for_automatic_takeoff.end())},
       {"errors", json::list(general_robot_info->errors.begin(), general_robot_info->errors.end())}};
 
