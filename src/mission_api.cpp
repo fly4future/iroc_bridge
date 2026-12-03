@@ -494,6 +494,55 @@ std::string IROCBridge::taskState(const PlanMsg &plan) {
   return holding_task > 0 ? "planning" : "finished";
 }
 
+void IROCBridge::trackEndings(double now) {
+  for (auto &[uuid, task] : tasks_) {
+    if (!task.plan) {
+      continue;
+    }
+    const auto state = taskState(*task.plan);
+    if (state != "finished" && state != "failed") {
+      task.last_live = state;
+      task.ended_at  = 0.0;
+      task.ended_as.clear();
+      continue;
+    }
+    if (task.ended_at > 0.0) {
+      continue;
+    }
+    if (state == "failed") {
+      task.ended_as = "failed";
+      task.ended_at = now;
+    } else if (task.last_live.empty()) {
+      task.ended_as = "finished";  // ended before this bridge saw it (e.g. replayed after a restart): not reported
+      task.ended_at = now - legacy_hold_s_ - 1.0;
+    } else {
+      // an ABORT drops the task as the drones switch to ABORTED: look at them now
+      bool aborted = task.last_live == "aborted";
+      for (const auto &name : task.plan->members) {
+        if (const auto it = peers_.find(name); it != peers_.end() && it->second.msg.phase == HB::PHASE_ABORTED) {
+          aborted = true;
+        }
+      }
+      task.ended_as = aborted ? "aborted"
+                      : (task.last_live == "planned" || task.last_live == "planning") ? "cancelled"
+                                                                                      : "finished";
+      task.ended_at = now;
+    }
+  }
+}
+
+std::string IROCBridge::legacyState(const std::string &uuid, double now) {
+  const auto it = tasks_.find(uuid);
+  if (uuid.empty() || it == tasks_.end() || !it->second.plan) {
+    return "none";
+  }
+  const auto &task = it->second;
+  if (task.ended_at == 0.0) {
+    return taskState(*task.plan);
+  }
+  return now - task.ended_at <= legacy_hold_s_ ? task.ended_as : "none";
+}
+
 std::string IROCBridge::currentTask() {
   const auto own = peers_.find(robot_name_);
   if (own != peers_.end() && !own->second.msg.task_uuid.empty() && tasks_.count(own->second.msg.task_uuid)) {
@@ -667,14 +716,16 @@ void IROCBridge::timerStatus() {
     static const std::map<std::string, std::string> legacy = {{"executing", "mission_executing"}, {"paused", "mission_paused"},
                                                                {"hold", "mission_paused"},        {"finished", "mission_completed"},
                                                                {"aborted", "mission_aborted"},    {"failed", "mission_error"},
-                                                               {"planned", "mission_uploaded"},   {"planning", "mission_uploaded"},
-                                                               {"none", "Not started"}};
-    const std::string state = current_plan ? taskState(*current_plan) : "none";
+                                                               {"cancelled", "mission_stopped"},  {"planned", "mission_uploaded"},
+                                                               {"planning", "mission_uploaded"},  {"none", "Not started"}};
+    trackEndings(now);
+    const std::string state = legacyState(current, now);
     feedback = json({{"progress", progress_n ? progress_sum / progress_n : 0.0},
                      {"mission_state", legacy.count(state) ? legacy.at(state) : state},
                      {"message", state},
-                     {"task_uuid", current},
+                     {"task_uuid", state == "none" ? std::string() : current},
                      {"robots", std::move(robots)}});
+    legacy_feedback_ = json(feedback);
   }
   for (auto &[type, m] : messages) {
     sendTelemetryJsonMessage(type, m);
@@ -1292,13 +1343,28 @@ crow::response IROCBridge::unloadMissionCallback() {
   return sendCommand(CommandMsg::CANCEL, "", "", uuid);
 }
 
+// The task as the swarm API shows it, plus the legacy fleet-manager fields the old waypoint page reads (success,
+// mission_state, progress, robots: those of the last /mission/feedback). An ended task only for legacy_hold_s_.
 crow::response IROCBridge::getMissionCallback([[maybe_unused]] const crow::request &req) {
   std::scoped_lock lock(mtx_mission_);
   const auto uuid = currentTask();
-  if (uuid.empty()) {
-    return json_response(200, json({{"task_uuid", ""}, {"state", "none"}}));
+  if (legacyState(uuid, steadyNow()) == "none") {
+    return json_response(200, json({{"task_uuid", ""}, {"state", "none"}, {"success", true}, {"message", "no active mission"},
+                                    {"mission_state", "Not started"}, {"progress", 0.0}, {"robots", json::list()}}));
   }
-  return json_response(200, taskJson(uuid));
+  auto j = taskJson(uuid);
+  j["success"] = true;
+  const auto dumped = crow::json::load(legacy_feedback_.dump());
+  if (dumped && dumped.has("mission_state") && std::string(dumped["task_uuid"].s()) == uuid) {
+    j["mission_state"] = std::string(dumped["mission_state"].s());
+    j["progress"]      = dumped["progress"].d();
+    j["robots"]        = json(dumped["robots"]);
+  } else {
+    j["mission_state"] = "mission_uploaded";  // just submitted: the next status tick fills it in
+    j["progress"]      = 0.0;
+    j["robots"]        = json::list();
+  }
+  return json_response(200, std::move(j));
 }
 
 // The legacy routes mean the current task (this drone's, else the newest).

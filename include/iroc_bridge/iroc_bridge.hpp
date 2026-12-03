@@ -268,6 +268,10 @@ private:
     std::optional<PlanMsg> proposal;  ///< An amendment waiting for approval.
     bool                   sent = false;  ///< sent on /telemetry since the last change
     double                 updated = 0.0; ///< steady clock [s]
+    // legacy API only: the drones drop an ended task, so how it ended is taken from how it looked before
+    std::string last_live;       ///< its state while drones still held it ("" = never seen held)
+    double      ended_at = 0.0;  ///< steady clock [s] when nobody held it any more (0 = held)
+    std::string ended_as;        ///< "finished", "aborted", "cancelled" (never started) or "failed"
   };
   std::map<std::string, peer_t> peers_;     ///< Every drone's last heartbeat (also this one's).
   std::map<std::string, task_t> tasks_;     ///< By task uuid.
@@ -303,6 +307,13 @@ private:
   std::vector<std::string> listedTasks();
   bool   heldByAnyDrone(const std::string &uuid);  ///< call with mtx_mission_ held
   std::string taskState(const PlanMsg &plan);  ///< call with mtx_mission_ held
+  // Legacy fleet-manager API (/mission, /mission/feedback) for the old waypoint page: FROZEN, bug fixes only; it goes
+  // once waypoint missions are planned on the swarm page. Like the fleet manager it reports a mission while it runs and
+  // an ended one for legacy_hold_s_ only, then "none".
+  void        trackEndings(double now);                          ///< call with mtx_mission_ held
+  std::string legacyState(const std::string &uuid, double now);  ///< call with mtx_mission_ held
+  static constexpr double legacy_hold_s_ = 30.0;
+  json        legacy_feedback_;  ///< the last /mission/feedback message (GET /mission repeats its progress)
   json   statusJson(const HeartbeatMsg &msg, double age);
   /// This drone as it is: safety area from MRS, telemetry, mission status (JSON text).
   std::string ownStateJson();
